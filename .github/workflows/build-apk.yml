@@ -4,6 +4,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,10 +19,35 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - name: Build Debug APK
+      - name: Build Debug APKs
         run: gradle assembleDebug --no-daemon
-      - name: Upload APK
+      - name: Verify APK Zip Integrity
+        run: |
+          ls -lh app/build/outputs/apk/debug/
+          for f in app/build/outputs/apk/debug/*.apk; do
+            unzip -t "$f" >/dev/null
+            echo "Verified OK: $f"
+          done
+      - name: Upload arm64-v8a APK (Recommended)
+        uses: actions/upload-artifact@v4
+        with:
+          name: T2VideoConverter-v2.0-arm64-apk
+          path: app/build/outputs/apk/debug/*arm64-v8a*.apk
+          compression-level: 0
+      - name: Upload Universal APK
         uses: actions/upload-artifact@v4
         with:
           name: T2VideoConverter-v2.0-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/*universal*.apk
+          compression-level: 0
+      - name: Publish Direct APK to GitHub Release v2.0
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/*arm64-v8a*.apk T2VideoConverter-v2.0-arm64-v8a.apk
+          if gh release view v2.0 >/dev/null 2>&1; then
+            gh release upload v2.0 T2VideoConverter-v2.0-arm64-v8a.apk --clobber
+          else
+            gh release create v2.0 T2VideoConverter-v2.0-arm64-v8a.apk --title "T2 视频转换器 v2.0" --notes "K-Touch T2 专用转换器 v2.0 (arm64-v8a 直装包，无需解压)"
+          fi
