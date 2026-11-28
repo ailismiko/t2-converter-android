@@ -1,4 +1,4 @@
-name: Build T2 Video Converter v2.0 APK
+name: Build T2 Video Converter v2.1 APK
 on:
   push:
     branches: [ "main", "master" ]
@@ -31,23 +31,23 @@ jobs:
       - name: Upload arm64-v8a APK (Recommended)
         uses: actions/upload-artifact@v4
         with:
-          name: T2VideoConverter-v2.0-arm64-apk
+          name: T2VideoConverter-v2.1-arm64-apk
           path: app/build/outputs/apk/debug/*arm64-v8a*.apk
           compression-level: 0
       - name: Upload Universal APK
         uses: actions/upload-artifact@v4
         with:
-          name: T2VideoConverter-v2.0-debug-apk
+          name: T2VideoConverter-v2.1-debug-apk
           path: app/build/outputs/apk/debug/*universal*.apk
           compression-level: 0
-      - name: Publish Direct APK to GitHub Release v2.0
+      - name: Publish Direct APK to GitHub Release v2.1
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/*arm64-v8a*.apk T2VideoConverter-v2.0-arm64-v8a.apk
-          if gh release view v2.0 >/dev/null 2>&1; then
-            gh release upload v2.0 T2VideoConverter-v2.0-arm64-v8a.apk --clobber
+          cp app/build/outputs/apk/debug/*arm64-v8a*.apk T2VideoConverter-v2.1-arm64-v8a.apk
+          if gh release view v2.1 >/dev/null 2>&1; then
+            gh release upload v2.1 T2VideoConverter-v2.1-arm64-v8a.apk --clobber
           else
-            gh release create v2.0 T2VideoConverter-v2.0-arm64-v8a.apk --title "T2 视频转换器 v2.0" --notes "K-Touch T2 专用转换器 v2.0 (arm64-v8a 直装包，无需解压)"
+            gh release create v2.1 T2VideoConverter-v2.1-arm64-v8a.apk --title "T2 视频转换器 v2.1" --notes "K-Touch T2 专用转换器 v2.1 (支持 entry.json 缓存目录自动解析重命名 · arm64-v8a 直装包)"
           fi

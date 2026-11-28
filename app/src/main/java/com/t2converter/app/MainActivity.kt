@@ -1,9 +1,12 @@
 package com.t2converter.app
 
 import android.content.ContentValues
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.format.Formatter
@@ -39,6 +42,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -48,12 +52,29 @@ enum class SubPosition(val label: String, val alignment: Int) {
     TOP("顶部", 8)
 }
 
+data class SelectedFolder(
+    val uri: Uri,
+    val label: String
+)
+
+data class DocNode(
+    val docId: String,
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long
+) {
+    val isDir: Boolean get() = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+}
+
 data class VideoTask(
     val uri: Uri,
     val displayName: String,
     val sizeBytes: Long,
     val episodeNumber: Int,
     val outputName: String,
+    val hasAutoMeta: Boolean = false,
+    val metaDetail: String = "",
+    val sourceFolderUri: String? = null,
     val subtitleUri: Uri? = null,
     val subtitleName: String? = null,
     val status: String = "等待转换",
@@ -105,19 +126,211 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun sanitizeFileSegment(raw: String, fallback: String): String {
+        val illegal = "/\\:*?\"<>|"
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            if (ch.code < 32 || illegal.indexOf(ch) >= 0) {
+                sb.append('_')
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString().trim().trim('.').ifBlank { fallback }
+    }
+
+    private fun defaultT2InitialTreeUri(): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Movies/T2Output"
+            )
+        } else null
+    }
+
+    private fun resolveTreeFolderLabel(treeUri: Uri): String {
+        val docId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Throwable) {
+            treeUri.lastPathSegment ?: "已选目录"
+        }
+        return if (docId.startsWith("primary:")) {
+            "/storage/emulated/0/" + docId.removePrefix("primary:")
+        } else {
+            docId
+        }
+    }
+
+    private fun listTreeChildren(treeUri: Uri, parentDocId: String): List<DocNode> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val result = mutableListOf<DocNode>()
+        try {
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE
+                ),
+                null,
+                null,
+                null
+            )?.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (c.moveToNext()) {
+                    val dId = if (idIdx >= 0 && !c.isNull(idIdx)) c.getString(idIdx) else continue
+                    val dName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else ""
+                    val dMime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else ""
+                    val dSize = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                    result.add(DocNode(dId, dName, dMime, dSize))
+                }
+            }
+        } catch (_: Throwable) {
+            // Ignore unreadable directories
+        }
+        return result
+    }
+
+    private fun pickVideoNode(nodes: List<DocNode>): DocNode? {
+        val videoExts = setOf("m4s", "mp4", "blv", "flv", "mkv")
+        val candidates = nodes.filter { node ->
+            if (node.isDir) return@filter false
+            val lower = node.name.lowercase()
+            if (lower.contains("audio")) return@filter false
+            val ext = lower.substringAfterLast('.', "")
+            ext in videoExts
+        }
+        return candidates.firstOrNull { it.name.equals("video.m4s", ignoreCase = true) }
+            ?: candidates.maxByOrNull { it.sizeBytes }
+    }
+
+    private fun pickSubtitleNode(nodes: List<DocNode>): DocNode? {
+        val subExts = setOf("ass", "ssa", "srt")
+        return nodes.firstOrNull { node ->
+            !node.isDir && node.name.lowercase().substringAfterLast('.', "") in subExts
+        }
+    }
+
+    private suspend fun scanTreeForBilibiliCaches(treeUri: Uri): List<VideoTask> = withContext(Dispatchers.IO) {
+        val found = mutableListOf<VideoTask>()
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootName = rootDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "root" }
+
+        fun walk(docId: String, folderName: String, depth: Int) {
+            val children = listTreeChildren(treeUri, docId)
+            if (children.isEmpty()) return
+
+            val entryNode = children.firstOrNull {
+                !it.isDir && it.name.equals("entry.json", ignoreCase = true)
+            }
+            if (entryNode != null) {
+                try {
+                    val entryUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entryNode.docId)
+                    val rawJson = contentResolver.openInputStream(entryUri)?.use {
+                        it.bufferedReader(Charsets.UTF_8).readText()
+                    } ?: ""
+                    if (rawJson.isNotBlank()) {
+                        val json = JSONObject(rawJson)
+                        val rawTitle = json.optString("title", "").trim()
+                        val typeTag = json.opt("type_tag")?.toString()?.trim() ?: ""
+                        val pageData = json.optJSONObject("page_data")
+                        val epObj = json.optJSONObject("ep")
+                        val page = pageData?.optInt("page", 0)?.takeIf { it > 0 }
+                            ?: epObj?.optInt("page", 0)?.takeIf { it > 0 }
+                            ?: 1
+                        val rawPart = pageData?.optString("part", "")?.trim()?.ifBlank { null }
+                            ?: epObj?.optString("index_title", "")?.trim()?.ifBlank { null }
+                            ?: "part$page"
+
+                        val safeTitle = sanitizeFileSegment(rawTitle, "未命名视频")
+                        val safePart = sanitizeFileSegment(rawPart, "part$page")
+                        val outputName = "$safeTitle.$safePart（page$page）.mp4"
+
+                        val tagDir = if (typeTag.isNotBlank()) {
+                            children.firstOrNull { it.isDir && it.name.equals(typeTag, ignoreCase = true) }
+                        } else null
+
+                        var searchNodes = if (tagDir != null) listTreeChildren(treeUri, tagDir.docId) else emptyList()
+                        var videoNode = pickVideoNode(searchNodes)
+                        var subNode = pickSubtitleNode(searchNodes) ?: pickSubtitleNode(children)
+
+                        if (videoNode == null) {
+                            videoNode = pickVideoNode(children)
+                        }
+                        if (videoNode == null) {
+                            for (subDir in children.filter { it.isDir && !it.name.startsWith(".") }) {
+                                val subChildren = listTreeChildren(treeUri, subDir.docId)
+                                val cand = pickVideoNode(subChildren)
+                                if (cand != null) {
+                                    videoNode = cand
+                                    if (subNode == null) subNode = pickSubtitleNode(subChildren)
+                                    break
+                                }
+                            }
+                        }
+
+                        if (videoNode != null) {
+                            val videoUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, videoNode.docId)
+                            val subUri = subNode?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it.docId) }
+                            val tagLabel = typeTag.ifBlank { tagDir?.name ?: "默认" }
+                            found.add(
+                                VideoTask(
+                                    uri = videoUri,
+                                    displayName = "$folderName/$tagLabel/${videoNode.name}",
+                                    sizeBytes = videoNode.sizeBytes,
+                                    episodeNumber = page,
+                                    outputName = outputName,
+                                    hasAutoMeta = true,
+                                    metaDetail = "缓存目录: $folderName · 清晰度: $tagLabel · page$page",
+                                    sourceFolderUri = treeUri.toString(),
+                                    subtitleUri = subUri,
+                                    subtitleName = subNode?.name
+                                )
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Skip malformed entry.json
+                }
+                return
+            }
+
+            if (depth < 4) {
+                val subDirs = children.filter { it.isDir && !it.name.startsWith(".") }
+                    .sortedWith { a, b -> naturalCompare(a.name, b.name) }
+                for (dir in subDirs) {
+                    walk(dir.docId, dir.name, depth + 1)
+                }
+            }
+        }
+
+        walk(rootDocId, rootName, 0)
+        found.sortedWith { a, b ->
+            val nameCmp = naturalCompare(a.outputName, b.outputName)
+            if (nameCmp != 0) nameCmp else a.episodeNumber.compareTo(b.episodeNumber)
+        }
+    }
+
     private fun recomputePendingNames(
         list: List<VideoTask>,
         rawSeries: String,
         rawStart: String
     ): List<VideoTask> {
-        val cleanSeries = rawSeries.trim().ifBlank { "梦想妄想世界" }
+        val cleanSeries = sanitizeFileSegment(rawSeries, "梦想妄想世界")
         val start = rawStart.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val padWidth = maxOf(2, (start + list.size - 1).toString().length)
-        return list.mapIndexed { idx, task ->
-            if (task.isCompleted) {
+        val manualIndices = list.mapIndexedNotNull { i, t -> if (!t.hasAutoMeta) i else null }
+        val padWidth = maxOf(2, (start + maxOf(1, manualIndices.size) - 1).toString().length)
+        var manualCounter = 0
+        return list.map { task ->
+            if (task.isCompleted || task.hasAutoMeta) {
                 task
             } else {
-                val ep = start + idx
+                val ep = start + manualCounter
+                manualCounter += 1
                 val epStr = ep.toString().padStart(padWidth, '0')
                 task.copy(
                     episodeNumber = ep,
@@ -133,8 +346,11 @@ class MainActivity : ComponentActivity() {
         val context = LocalContext.current
         var seriesName by remember { mutableStateOf("梦想妄想世界") }
         var startEp by remember { mutableStateOf("1") }
+        var selectedFolders by remember { mutableStateOf(listOf<SelectedFolder>()) }
         var tasks by remember { mutableStateOf(listOf<VideoTask>()) }
         var isRunning by remember { mutableStateOf(false) }
+        var isScanningFolders by remember { mutableStateOf(false) }
+        var scanNotice by remember { mutableStateOf("") }
         var showSpecs by remember { mutableStateOf(false) }
 
         var subEnabled by remember { mutableStateOf(false) }
@@ -144,26 +360,59 @@ class MainActivity : ComponentActivity() {
 
         val scope = rememberCoroutineScope()
 
+        val folderPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocumentTree()
+        ) { treeUri ->
+            if (treeUri == null) return@rememberLauncherForActivityResult
+            try {
+                contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Throwable) {
+                // Ignore if provider does not support persistable permissions
+            }
+            val label = resolveTreeFolderLabel(treeUri)
+            if (selectedFolders.none { it.uri.toString() == treeUri.toString() }) {
+                selectedFolders = selectedFolders + SelectedFolder(treeUri, label)
+            }
+            isScanningFolders = true
+            scanNotice = "正在扫描 $label 中的 entry.json ..."
+            scope.launch {
+                val scanned = scanTreeForBilibiliCaches(treeUri)
+                if (scanned.isEmpty()) {
+                    scanNotice = "在 $label 中未找到包含 entry.json 的缓存目录"
+                } else {
+                    val existingUris = tasks.map { it.uri.toString() }.toHashSet()
+                    val newlyAdded = scanned.filter { it.uri.toString() !in existingUris }
+                    tasks = tasks + newlyAdded
+                    if (newlyAdded.any { it.subtitleUri != null }) {
+                        subEnabled = true
+                    }
+                    scanNotice = "已从 $label 解析 ${scanned.size} 项（新增 ${newlyAdded.size} 项）"
+                }
+                isScanningFolders = false
+            }
+        }
+
         val videoPicker = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenMultipleDocuments()
         ) { uris ->
             if (uris.isEmpty()) return@rememberLauncherForActivityResult
             val named = uris.map { uri -> uri to resolveFileMeta(uri) }
                 .sortedWith { a, b -> naturalCompare(a.second.first, b.second.first) }
-            val start = startEp.toIntOrNull()?.coerceAtLeast(1) ?: 1
-            val padWidth = maxOf(2, (start + named.size - 1).toString().length)
-            val cleanSeries = seriesName.trim().ifBlank { "梦想妄想世界" }
-            tasks = named.mapIndexed { idx, (uri, meta) ->
-                val ep = start + idx
-                val epStr = ep.toString().padStart(padWidth, '0')
+            val existingUris = tasks.map { it.uri.toString() }.toHashSet()
+            val added = named.filter { it.first.toString() !in existingUris }.map { (uri, meta) ->
                 VideoTask(
                     uri = uri,
                     displayName = meta.first,
                     sizeBytes = meta.second,
-                    episodeNumber = ep,
-                    outputName = "${cleanSeries}_${epStr}.mp4"
+                    episodeNumber = 1,
+                    outputName = meta.first,
+                    hasAutoMeta = false
                 )
             }
+            tasks = recomputePendingNames(tasks + added, seriesName, startEp)
         }
 
         val subtitlePicker = rememberLauncherForActivityResult(
@@ -237,6 +486,7 @@ class MainActivity : ComponentActivity() {
         val completedCount = tasks.count { it.isCompleted }
         val failedCount = tasks.count { it.isFailed }
         val totalProgress = if (tasks.isEmpty()) 0f else tasks.map { it.progress }.average().toFloat()
+        val autoMetaCount = tasks.count { it.hasAutoMeta }
 
         Scaffold(
             topBar = {
@@ -257,13 +507,13 @@ class MainActivity : ComponentActivity() {
                             )
                             Column {
                                 Text(
-                                    "T2 视频转换器 2.0",
+                                    "T2 视频转换器 2.1",
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
                                 )
                                 Text(
-                                    "K-Touch T2 老年机专用 · 本地离线版",
+                                    "K-Touch T2 老年机专用 · 自动解析 entry.json",
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
@@ -281,7 +531,7 @@ class MainActivity : ComponentActivity() {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // 1. Batch Naming & File Selection Card
+                // 1. Folder Scanner + Batch Naming & File Selection Card
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -292,10 +542,78 @@ class MainActivity : ComponentActivity() {
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                "剧集命名与文件导入",
+                                "缓存目录扫描与剧集命名",
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 15.sp
                             )
+                            Text(
+                                "默认参考路径: /storage/emulated/0/Movies/T2Output/（支持多选目录累加扫描 c_* 子文件夹中的 entry.json）",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { folderPicker.launch(defaultT2InitialTreeUri()) },
+                                    enabled = !isRunning && !isScanningFolders,
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) { Text(if (selectedFolders.isEmpty()) "选择缓存目录" else "再添目录 (多选)", maxLines = 1) }
+
+                                OutlinedButton(
+                                    onClick = { videoPicker.launch(arrayOf("*/*")) },
+                                    enabled = !isRunning && !isScanningFolders,
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) { Text("单选 MP4 / M4S", maxLines = 1) }
+                            }
+
+                            if (isScanningFolders) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            if (scanNotice.isNotBlank()) {
+                                Text(
+                                    scanNotice,
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF1D4ED8),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0xFFEFF6FF), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+
+                            if (selectedFolders.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    selectedFolders.forEach { folder ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(Color(0xFFF8FAFC), RoundedCornerShape(10.dp))
+                                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                folder.label,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!isRunning) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val target = folder.uri.toString()
+                                                        selectedFolders = selectedFolders.filter { it.uri.toString() != target }
+                                                        tasks = tasks.filter { it.sourceFolderUri != target || it.isCompleted }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                                ) { Text("移除", fontSize = 11.sp, color = Color(0xFFDC2626)) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedTextField(
                                     value = seriesName,
@@ -305,7 +623,7 @@ class MainActivity : ComponentActivity() {
                                             tasks = recomputePendingNames(tasks, next, startEp)
                                         }
                                     },
-                                    label = { Text("剧集名称") },
+                                    label = { Text("手动剧集名 (非缓存目录用)") },
                                     singleLine = true,
                                     enabled = !isRunning,
                                     modifier = Modifier.weight(2f)
@@ -325,14 +643,16 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            val previewClean = seriesName.trim().ifBlank { "梦想妄想世界" }
+                            val previewClean = sanitizeFileSegment(seriesName, "梦想妄想世界")
                             val previewStart = startEp.toIntOrNull()?.coerceAtLeast(1) ?: 1
                             val previewCount = maxOf(1, tasks.size)
                             val padW = maxOf(2, (previewStart + previewCount - 1).toString().length)
                             val firstName = "${previewClean}_${previewStart.toString().padStart(padW, '0')}.mp4"
                             val lastName = "${previewClean}_${(previewStart + previewCount - 1).toString().padStart(padW, '0')}.mp4"
                             Text(
-                                if (tasks.size <= 1) "输出命名预览: $firstName"
+                                if (autoMetaCount > 0)
+                                    "entry.json 自动命名已启用 ($autoMetaCount 项): 格式 {title}.{part}（page{page}）.mp4"
+                                else if (tasks.size <= 1) "输出命名预览: $firstName"
                                 else "输出命名预览: $firstName 至 $lastName",
                                 fontSize = 12.sp,
                                 color = Color(0xFF1D4ED8),
@@ -342,30 +662,23 @@ class MainActivity : ComponentActivity() {
                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                             )
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { videoPicker.launch(arrayOf("*/*")) },
-                                    enabled = !isRunning,
-                                    modifier = Modifier.weight(1f).height(46.dp)
-                                ) { Text("多选 MP4 / M4S", maxLines = 1) }
-                                Button(
-                                    onClick = {
-                                        tasks = recomputePendingNames(tasks, seriesName, startEp)
-                                        isRunning = true
-                                        scope.launch {
-                                            for (idx in tasks.indices) {
-                                                if (tasks[idx].isCompleted) continue
-                                                val done = CompletableDeferred<Unit>()
-                                                runTaskAt(idx) { done.complete(Unit) }
-                                                done.await()
-                                            }
-                                            isRunning = false
+                            Button(
+                                onClick = {
+                                    tasks = recomputePendingNames(tasks, seriesName, startEp)
+                                    isRunning = true
+                                    scope.launch {
+                                        for (idx in tasks.indices) {
+                                            if (tasks[idx].isCompleted) continue
+                                            val done = CompletableDeferred<Unit>()
+                                            runTaskAt(idx) { done.complete(Unit) }
+                                            done.await()
                                         }
-                                    },
-                                    enabled = tasks.any { !it.isCompleted } && !isRunning,
-                                    modifier = Modifier.weight(1f).height(46.dp)
-                                ) { Text(if (isRunning) "转换中..." else "开始批量转换", maxLines = 1) }
-                            }
+                                        isRunning = false
+                                    }
+                                },
+                                enabled = tasks.any { !it.isCompleted } && !isRunning && !isScanningFolders,
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) { Text(if (isRunning) "批量转换进行中..." else "开始批量转换 (${tasks.count { !it.isCompleted }} 项)", maxLines = 1) }
                         }
                     }
                 }
@@ -591,7 +904,11 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     if (!isRunning) {
-                                        TextButton(onClick = { tasks = emptyList() }) {
+                                        TextButton(onClick = {
+                                            tasks = emptyList()
+                                            selectedFolders = emptyList()
+                                            scanNotice = ""
+                                        }) {
                                             Text("清空列表", color = Color(0xFFDC2626), fontSize = 12.sp)
                                         }
                                     }
@@ -634,6 +951,16 @@ class MainActivity : ComponentActivity() {
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFF1D4ED8)
+                                )
+                            }
+
+                            if (item.metaDetail.isNotBlank()) {
+                                Text(
+                                    item.metaDetail,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF1D4ED8),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
