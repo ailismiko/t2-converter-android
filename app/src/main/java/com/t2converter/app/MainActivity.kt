@@ -507,7 +507,7 @@ class MainActivity : ComponentActivity() {
                             )
                             Column {
                                 Text(
-                                    "T2 视频转换器 2.1",
+                                    "T2 视频转换器 3.0",
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
